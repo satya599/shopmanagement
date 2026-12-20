@@ -1,0 +1,52 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+Devanagari:wght@400;500;600;700&family=Playfair+Display:wght@400;500;600;700&display=swap');
+@import 'tailwindcss';
+
+@theme {
+  --font-sans: 'Inter', 'Noto Sans Devanagari', sans-serif;
+  --font-display: 'Playfair Display', 'Noto Sans Devanagari', serif;
+  --color-ink: #0b0b0b;
+  --color-panel: #161615;
+  --color-line: #2b2924;
+  --color-cream: #f5f2e9;
+  --color-muted: #aaa8a1;
+  --color-gold: #e0bd60;
+  --color-positive: #77c998;
+  --color-negative: #ef8c82;
+}
+
+@layer base {
+  html {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body { background: var(--color-ink); color: var(--color-cream); font-variant-numeric: tabular-nums; }
+  button, select { cursor: pointer; }
+  ::selection { background: #e0bd60; color: #0b0b0b; }
+  input, select, textarea { color-scheme: dark; }
+  @media print {
+    body { background: white; color: black; }
+    body * { visibility: hidden; }
+    dialog:has([data-print]) { position: absolute; inset: 0 auto auto 0; display: block; width: 100%; max-width: none; max-height: none; margin: 0; overflow: visible; border: 0; padding: 0; }
+    dialog::backdrop { display: none; }
+    [data-print], [data-print] * { visibility: visible; }
+    [data-print] { display: grid; background: white; color: black; padding: 32px; }
+    [data-print] [data-no-print], [data-print] [data-no-print] * { display: none; }
+  }
+
+  :where(a, button, input, select, textarea, summary, [role='button'], [role='tab']):focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: 2px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      scroll-behavior: auto !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+}
