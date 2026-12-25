@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { balance, dateLabel, download, money, num, purities, relative, round, seed, status, sum, today, uid, type Customer, type Product, type Purity, type State, type Transaction } from './ledger'
+import { balance, dateLabel, download, emptyState, money, num, purities, relative, removeSampleData, round, status, sum, today, uid, type Customer, type Product, type Purity, type State, type Transaction } from './ledger'
 
 const icons = {
   grid: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
@@ -156,7 +156,18 @@ const salesGraph = (transactions: Transaction[], days: number, end = today()) =>
 }
 
 export default function App() {
-  const [state, setState] = useState<State>(() => { try { const stored = localStorage.getItem('maruf-ledger-v1'); return stored ? JSON.parse(stored) as State : seed() } catch { return seed() } })
+  const [state, setState] = useState<State>(() => {
+    try {
+      const stored = localStorage.getItem('maruf-ledger-v2')
+      if (stored) return JSON.parse(stored) as State
+      const legacy = localStorage.getItem('maruf-ledger-v1')
+      if (!legacy) return emptyState()
+      const cleaned = removeSampleData(JSON.parse(legacy) as State)
+      localStorage.setItem('maruf-ledger-v2', JSON.stringify(cleaned))
+      localStorage.removeItem('maruf-ledger-v1')
+      return cleaned
+    } catch { return emptyState() }
+  })
   const [page, setPage] = useState<Page>('Dashboard')
   const [collapsed, collapse] = useState(false)
   const [mobile, openMobile] = useState(false)
@@ -170,14 +181,14 @@ export default function App() {
   const [reportEnd, setReportEnd] = useState(today())
   const [search, setSearch] = useState('')
   const { transactions, customers, products, rates } = state
-  const currentRates = rates[0]
+  const currentRates = rates[0] ?? { date: '', time: '', values: { '24K': 0, '22K': 0, '18K': 0, Silver: 0 } }
   const hi = state.language === 'hi'
   const tr = (en: string, hindi: string) => hi ? hindi : en
   const pageTitle = (p: Page) => tr(p, nav.find(n => n[0] === p)?.[1] ?? p)
   const notify = (text: string) => setToast(text)
   useEffect(() => { if (!toast) return; const timer = setTimeout(() => setToast(''), 4200); return () => clearTimeout(timer) }, [toast])
   const save = (next: State, message: string) => {
-    try { localStorage.setItem('maruf-ledger-v1', JSON.stringify(next)); setState(next); notify(message); return true }
+    try { localStorage.setItem('maruf-ledger-v2', JSON.stringify(next)); setState(next); notify(message); return true }
     catch { setError('Browser storage is full or unavailable. No changes were saved.'); notify('Changes could not be saved.'); return false }
   }
   const goto = (target: Page) => { setPage(target); setQuery(''); setFilter('All'); openMobile(false); window.scrollTo({ top: 0 }); }
@@ -336,11 +347,11 @@ export default function App() {
           }} /><section className={`${panel} mt-4`}><h2 className="px-4 py-4 font-display text-xl font-semibold">Recent invoices</h2>{transTable(sales.slice(0, 5))}</section></>}
           {page === 'Inventory' && <section className={panel}>{filterBar('Search products or product IDs…', ['Gold', 'Silver', 'Low stock'])}<Table heads={['Product', 'Product ID', 'Purity', 'Gross / net', 'Unit cost', 'Quantity', 'Valuation', 'Status', 'Actions']} rows={products.filter(p => matches(p.name, p.id) && (filter === 'All' || (filter === 'Gold' && p.purity !== 'Silver') || (filter === 'Silver' && p.purity === 'Silver') || (filter === 'Low stock' && p.qty <= 3))).map(p => [<div className="flex items-center gap-3"><Photo photo={p.photo} name={p.name} />{p.name}</div>, p.id, p.purity, `${num(p.gross)} / ${num(p.net)} g`, money(p.cost), p.qty, money(p.qty * p.cost), <Badge value={!p.qty ? 'Out of stock' : p.qty <= 3 ? 'Low stock' : 'In stock'} />, <button className={btn} onClick={() => show('stock', p.id)}>Adjust stock</button>])} /></section>}
           {(page === 'Purchases' || page === 'Sales' || page === 'Expenses') && <section className={panel}>{filterBar('Search by name or reference…', ['Pending', 'Overdue', 'Paid'])}{transTable(visibleTransactions(page === 'Purchases' ? purchases : page === 'Sales' ? sales : expenses))}</section>}
-          {page === 'Gold & Silver Rates' && <><div className="mb-4 grid grid-cols-2 gap-3 xl:grid-cols-4">{purities.map(p => <div key={p} className={`${panel} p-4`}><span className="text-sm text-muted">{p === 'Silver' ? p : `${p} Gold`} / gram</span><p className="my-2 text-xl font-semibold text-gold">{money(currentRates.values[p])}</p><span className="text-sm text-muted">{dateLabel(currentRates.date)} · {currentRates.time}</span></div>)}</div><Chart title="Historical metal rates" subtitle="Gold and silver prices per gram" labels={[...rates].slice(0, 6).reverse().map(r => new Date(`${r.date}T12:00`).toLocaleDateString('en-GB', { month: 'short', day: 'numeric' }))} series={purities.map((p, i) => ({ name: p, color: ['#e0bd60', '#c28e5c', '#77c998', '#a6b4ce'][i], values: [...rates].slice(0, 6).reverse().map(r => r.values[p]) }))} /><section className={`${panel} mt-4`}><h2 className="p-4 font-display text-xl">Rate history</h2><Table heads={['Effective date', 'Time', ...purities]} rows={rates.map(r => [dateLabel(r.date), r.time, ...purities.map(p => money(r.values[p]))])} /></section></>}
+          {page === 'Gold & Silver Rates' && <><div className="mb-4 grid grid-cols-2 gap-3 xl:grid-cols-4">{purities.map(p => <div key={p} className={`${panel} p-4`}><span className="text-sm text-muted">{p === 'Silver' ? p : `${p} Gold`} / gram</span><p className="my-2 text-xl font-semibold text-gold">{rates.length ? money(currentRates.values[p]) : 'Not set'}</p><span className="text-sm text-muted">{rates.length ? `${dateLabel(currentRates.date)} · ${currentRates.time}` : 'Add your current rate'}</span></div>)}</div><Chart title="Historical metal rates" subtitle="Gold and silver prices per gram" labels={[...rates].slice(0, 6).reverse().map(r => new Date(`${r.date}T12:00`).toLocaleDateString('en-GB', { month: 'short', day: 'numeric' }))} series={purities.map((p, i) => ({ name: p, color: ['#e0bd60', '#c28e5c', '#77c998', '#a6b4ce'][i], values: [...rates].slice(0, 6).reverse().map(r => r.values[p]) }))} /><section className={`${panel} mt-4`}><h2 className="p-4 font-display text-xl">Rate history</h2><Table heads={['Effective date', 'Time', ...purities]} rows={rates.map(r => [dateLabel(r.date), r.time, ...purities.map(p => money(r.values[p]))])} /></section></>}
           {page === 'Reports & Analytics' && <div className="grid gap-4"><section className={`${panel} flex flex-wrap items-end gap-3 p-4`}><Field label="From"><input aria-label="From date" className={control} type="date" value={reportStart} max={reportEnd} onChange={e => e.target.value && setReportStart(e.target.value)} /></Field><Field label="To"><input aria-label="To date" className={control} type="date" value={reportEnd} min={reportStart} onChange={e => e.target.value && setReportEnd(e.target.value)} /></Field><div className="flex flex-wrap gap-2">{[1, 7, 30].map((n, i) => <button key={n} className={btn} onClick={() => { setReportStart(relative(1 - n)); setReportEnd(today()) }}>{['Daily', 'Weekly', 'Monthly'][i]}</button>)}</div><button className={btn} onClick={() => download('maruf-report', [['Metric', 'NPR'], ...reportRows, [], ['Reference', 'Date', 'Type', 'Name', 'Total NPR'], ...report.map(t => [t.id, t.date, t.kind, t.name, t.total])])}><Icon name="export" size={16} />Excel CSV</button><button className={primary} onClick={() => show('report')}>Print / PDF</button></section><Chart title="Business performance" subtitle="Sales and purchases for the selected period" {...salesGraph(report, reportDays, reportEnd)} /><section className={panel}><Table heads={['Metric', 'NPR']} rows={reportRows.map(([label, value]) => [label, money(value)])} /></section><section className={panel}><h2 className="p-4 font-display text-xl">Transaction details</h2>{transTable(report)}</section></div>}
-          {page === 'Settings' && <section className={`${panel} grid max-w-2xl gap-5 p-5`}><h2 className="font-display text-xl font-semibold">{tr('Workspace preferences', 'कार्यक्षेत्र की प्राथमिकताएँ')}</h2><Field label={tr('Interface language', 'इंटरफ़ेस भाषा')}><select className={control} value={state.language} onChange={e => save({ ...state, language: e.target.value as State['language'] }, 'Language preference saved.')}><option value="en">English</option><option value="hi">हिन्दी</option></select></Field><label className="flex min-h-11 items-center justify-between gap-4 text-sm"><span>Show in-app payment alerts<span className="block text-muted">Alerts appear only when this workspace is open.</span></span><input type="checkbox" className="size-5 accent-gold" checked={state.reminders} onChange={e => save({ ...state, reminders: e.target.checked }, 'Reminder preference saved.')} /></label><div className="rounded-lg border border-gold/20 bg-gold/5 p-4 text-sm text-muted"><strong className="block text-gold">Local demo · NPR</strong>Records and uploaded images are stored in this browser. Firebase sign-in, cloud synchronization and scheduled notifications are not connected.</div></section>}
+          {page === 'Settings' && <section className={`${panel} grid max-w-2xl gap-5 p-5`}><h2 className="font-display text-xl font-semibold">{tr('Workspace preferences', 'कार्यक्षेत्र की प्राथमिकताएँ')}</h2><Field label={tr('Interface language', 'इंटरफ़ेस भाषा')}><select className={control} value={state.language} onChange={e => save({ ...state, language: e.target.value as State['language'] }, 'Language preference saved.')}><option value="en">English</option><option value="hi">हिन्दी</option></select></Field><label className="flex min-h-11 items-center justify-between gap-4 text-sm"><span>Show in-app payment alerts<span className="block text-muted">Alerts appear only when this workspace is open.</span></span><input type="checkbox" className="size-5 accent-gold" checked={state.reminders} onChange={e => save({ ...state, reminders: e.target.checked }, 'Reminder preference saved.')} /></label><div className="rounded-lg border border-gold/20 bg-gold/5 p-4 text-sm text-muted"><strong className="block text-gold">Browser storage · NPR</strong>Records and uploaded images are currently stored in this browser. The PostgreSQL schema is in the backend directory; cloud synchronization is not connected yet.</div></section>}
         </>}
-        <footer className="mt-6 flex flex-wrap justify-between gap-2 border-t border-line pt-4 text-sm text-muted"><span>MARUF JEWELLERY MANAGER</span><span>Local demo · Nepalese Rupees (NPR)</span></footer>
+        <footer className="mt-6 flex flex-wrap justify-between gap-2 border-t border-line pt-4 text-sm text-muted"><span>MARUF JEWELLERY MANAGER</span><span>Browser storage · Nepalese Rupees (NPR)</span></footer>
       </main>
     </div>
     {toast && <div role="status" className="fixed right-4 bottom-4 z-50 flex max-w-[calc(100%-2rem)] items-center gap-2 rounded-xl border border-gold/35 bg-panel px-4 py-3 text-sm text-cream shadow-xl"><span className="text-gold"><Icon name="bell" size={16} /></span>{toast}</div>}
