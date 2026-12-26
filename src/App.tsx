@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { balance, dateLabel, download, emptyState, money, num, purities, relative, removeSampleData, round, status, sum, today, uid, type Customer, type Product, type Purity, type State, type Transaction } from './ledger'
 import { supabase } from '../utils/supabase'
-import { loadWorkspaceState, saveWorkspaceState } from '../utils/database'
+import { databaseRpc, loadWorkspaceState, saveWorkspaceState } from '../utils/database'
 import type { Session } from '@supabase/supabase-js'
 const icons = {
   grid: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
@@ -315,8 +315,7 @@ export default function App() {
     setDbError('')
     void (async () => {
       try {
-        const { data: claimed, error: claimError } = await supabase.rpc('claim_workspace')
-        if (claimError) throw claimError
+        const claimed = await databaseRpc<boolean>('claim_workspace')
         if (claimed !== true) throw new Error('This account is not configured as the workspace owner. Assign its Supabase Auth UID to workspace_settings.owner_id.')
         let remoteState = await loadWorkspaceState()
         const hasRemoteData = remoteState.customers.length + remoteState.products.length + remoteState.transactions.length + remoteState.rates.length > 0
@@ -545,17 +544,66 @@ export default function App() {
       {modal.type === 'payment' && selected && form(<><p className="text-sm text-muted sm:col-span-2">{selected.name} · {selected.id} · {money(balance(selected))} outstanding. Enter the full balance to mark this invoice paid.</p><Field label="Payment amount (NPR)"><Input name="amount" type="number" min={0.01} value={balance(selected)} /></Field><Field label="Payment date"><Input name="date" type="date" value={today()} /></Field></>, 'Record payment')}
       {modal.type === 'reschedule' && selected && form(<><p className="text-sm text-muted sm:col-span-2">{selected.name} · {money(balance(selected))} outstanding</p><Field label="New due date"><Input name="date" type="date" value={selected.due || today()} /></Field><Field label="Reminder time"><Input name="time" type="time" value={selected.time || '10:00'} /></Field></>, 'Reschedule')}
       {modal.type === 'profile' && person && <><div className="mb-4 flex items-center gap-3"><Photo photo={person.photo} name={person.name} /><div><h3 className="font-display text-xl">{person.name}</h3><p className="text-sm text-muted">{person.phone} · {person.address || 'No address'}</p></div></div><p className="mb-4 text-sm text-gold">Outstanding: {money(sum(sales.filter(t => t.customer === person.id), balance))}</p><h3 className="mb-2 font-display text-lg">Purchases & credit history</h3>{transTable(sales.filter(t => t.customer === person.id))}<h3 className="my-2 font-display text-lg">Payment history</h3><Table heads={['Invoice', 'Date', 'Payment']} rows={sales.filter(t => t.customer === person.id).flatMap(t => t.payments.map(p => [t.id, dateLabel(p.date), money(p.amount)]))} /><div className="mt-4"><button className={btn} onClick={() => download(`statement-${person.id}`, [['Invoice', 'Date', 'Billed NPR', 'Paid NPR', 'Outstanding NPR'], ...sales.filter(t => t.customer === person.id).map(t => [t.id, t.date, t.total, t.total - balance(t), balance(t)])])}><Icon name="export" size={16} />Export statement CSV</button></div></>}
-      {modal.type === 'invoice' && selected && <><div data-print className="grid gap-3"><div className="border-b border-line pb-3"><p className="font-display text-2xl font-semibold text-gold print:text-black">MARUF JEWELLERY</p><p className="text-sm">{selected.kind} · {selected.id} · {dateLabel(selected.date)}</p></div><div className="text-sm"><strong>{selected.name}</strong>{customers.filter(c => c.id === selected.customer).map(c => <p key={c.id}>{c.phone}{c.address ? ` · ${c.address}` : ''}</p>)}</div>{selected.product && <div className="flex items-center gap-3 text-sm"><Photo photo={selected.product.photo} name={selected.product.name} /><div><strong>{selected.product.name}</strong><p>{selected.product.id} · {selected.product.purity} · Qty {selected.qty} · Gross {num(selected.product.gross)} g · Net {num(selected.product.net)} g · Wastage {num(selected.wastage ?? 0)} g · Chargeable {num(selected.product.net + (selected.wastage ?? 0))} g · Stone/non-metal {num(round(selected.product.gross - selected.product.net))} g per unit</p></div></div>}<dl className="grid grid-cols-2 gap-2 border-y border-line py-3 text-sm">{(selected.product ? [['Metal rate per gram', money(selected.rate ?? 0)], ['Making charge per gram', money(selected.making ?? 0)], ['Metal value', money(round((selected.product.net + (selected.wastage ?? 0)) * (selected.rate ?? 0)) * (selected.qty ?? 1))], ['Making charges', money(round((selected.product.net + (selected.wastage ?? 0)) * (selected.making ?? 0)) * (selected.qty ?? 1))], ['Other charges', money(selected.other ?? 0)], ['Tax', money(selected.tax ?? 0)], ['Discount', money(selected.discount ?? 0)]] : []).concat([['Total', money(selected.total)], ['Payments received / made', money(selected.total - balance(selected))], ['Outstanding balance', money(balance(selected))], ['Due date', dateLabel(selected.due)]]).map(([label, value]) => <div key={label}><dt>{label}</dt><dd className="font-semibold">{value}</dd></div>)}</dl><h3 className="font-display text-lg">Payment history</h3>{selected.payments.length ? <ul className="grid gap-1 text-sm">{selected.payments.map((p, i) => <li key={i}>{dateLabel(p.date)} · {money(p.amount)}</li>)}</ul> : <p className="text-sm">No payments recorded.</p>}{!!selected.history?.length && <><h3 className="font-display text-lg">Reminder history</h3><ul className="grid gap-1 text-sm">{selected.history.map((entry, i) => <li key={i}>{entry}</li>)}</ul></>}</div><div className="mt-4 flex flex-wrap justify-end gap-2">{balance(selected) > 0 && <button className={btn} onClick={() => show('payment', selected.id)}>Record payment</button>}<button className={primary} onClick={() => window.print()}>Print / Save PDF</button></div></>}
+      {modal.type === 'invoice' && selected && <InvoiceDocument transaction={selected} customers={customers} onPayment={() => show('payment', selected.id)} />}
       {modal.type === 'report' && <><div data-print><h2 className="mb-2 font-display text-2xl">MARUF JEWELLERY · Business report</h2><p className="mb-3 text-sm">{dateLabel(reportStart)} – {dateLabel(reportEnd)}</p><dl className="grid gap-2 text-sm">{reportRows.map(([label, value]) => <div key={label} className="flex justify-between gap-3"><dt>{label}</dt><dd>{money(value)}</dd></div>)}</dl></div><div className="mt-4 flex justify-end"><button className={primary} onClick={() => window.print()}>Print / Save PDF</button></div></>}
       {modal.type === 'search' && <><input autoFocus aria-label="Search pages, customers and invoices" className={control} placeholder="Search pages, customers and invoices…" value={search} onChange={e => setSearch(e.target.value)} /><div className="mt-3 grid gap-1">{(() => { const q = search.toLowerCase().trim(); const links = nav.filter(n => `${n[0]} ${n[1]}`.toLowerCase().includes(q)).slice(0, 5).map(n => ({ label: pageTitle(n[0]), click: () => { close(); goto(n[0]) } })); const names = q ? customers.filter(c => c.name.toLowerCase().includes(q)).slice(0, 4).map(c => ({ label: c.name, click: () => show('profile', c.id) })) : []; const ids = q ? transactions.filter(t => t.id.toLowerCase().includes(q)).slice(0, 4).map(t => ({ label: `${t.id} · ${t.name}`, click: () => show('invoice', t.id) })) : []; const results = [...links, ...names, ...ids]; return results.length ? results.map(r => <button key={r.label} className={`${btn} justify-between`} onClick={r.click}>{r.label}<Icon name="arrow" size={16} /></button>) : <Empty>No results found.</Empty> })()}</div></>}
     </ModalShell>}
   </div>
 }
 
+function InvoiceDocument({ transaction, customers, onPayment }: { transaction: Transaction; customers: Customer[]; onPayment: () => void }) {
+  const customer = customers.find(person => person.id === transaction.customer)
+  const quantity = transaction.qty ?? 1
+  const wastage = transaction.wastage ?? 0
+  const net = transaction.product?.net ?? 0
+  const chargeableWeight = net + wastage
+  const metalValue = round(chargeableWeight * (transaction.rate ?? 0)) * quantity
+  const makingValue = round(chargeableWeight * (transaction.making ?? 0)) * quantity
+  const paid = round(transaction.total - balance(transaction))
+  const statusLabel = status(transaction)
+  const isSale = transaction.kind === 'Sale'
+  const partyLabel = isSale ? 'Billed to' : transaction.kind === 'Purchase' ? 'Supplier' : 'Expense'
+  const rows: [string, string][] = transaction.product ? [
+    ['Metal rate', `${money(transaction.rate ?? 0)} / g`],
+    ['Metal value', money(metalValue)],
+    ['Making charges', money(makingValue)],
+    ['Other charges', money(transaction.other ?? 0)],
+    ['Tax', money(transaction.tax ?? 0)],
+    ['Discount', `− ${money(transaction.discount ?? 0)}`],
+  ] : []
+  return <>
+    <div data-print className="grid gap-6 rounded-xl bg-white p-4 text-[#24211b] sm:p-7">
+      <header className="flex flex-wrap items-start justify-between gap-4 border-b border-[#dedbd3] pb-5">
+        <div className="flex items-center gap-3"><span className="grid size-12 place-items-center rounded-xl border border-[#b8913c] bg-[#f8f2e3] text-[#80601b]"><Icon name="gem" size={25} /></span><div><p className="font-display text-xl font-semibold tracking-[.1em]">MARUF JEWELLERY</p><p className="mt-1 text-xs uppercase tracking-[.16em] text-[#756f63]">Jewellery sales and billing</p></div></div>
+        <div className="text-right"><p className="text-xs font-semibold uppercase tracking-[.2em] text-[#8b6b25]">{transaction.kind === 'Sale' ? 'Sales invoice' : transaction.kind === 'Purchase' ? 'Purchase record' : 'Expense record'}</p><p className="mt-1 font-display text-2xl font-semibold">{transaction.id}</p><p className="mt-1 text-sm text-[#756f63]">{dateLabel(transaction.date)}</p></div>
+      </header>
+      <section className="grid gap-3 sm:grid-cols-[1fr_auto] sm:items-start">
+        <div><p className="mb-1 text-xs font-semibold uppercase tracking-[.14em] text-[#756f63]">{partyLabel}</p><p className="font-semibold">{transaction.name}</p>{customer && <p className="mt-1 text-sm text-[#5f5a50]">{customer.phone}{customer.address ? ` · ${customer.address}` : ''}</p>}</div>
+        <div className="rounded-lg border border-[#dedbd3] px-3 py-2 text-sm"><span className="mr-2 text-[#756f63]">Status</span><strong>{statusLabel}</strong></div>
+      </section>
+      <section className="overflow-x-auto rounded-lg border border-[#dedbd3]">
+        <table className="w-full min-w-[620px] text-left text-sm">
+          <thead className="bg-[#f5f2eb] text-xs uppercase tracking-wide text-[#645e52]"><tr><th className="px-3 py-3">Item</th><th className="px-3 py-3">Qty</th><th className="px-3 py-3">Gross</th><th className="px-3 py-3">Wastage</th><th className="px-3 py-3">Net metal</th><th className="px-3 py-3 text-right">Total</th></tr></thead>
+          <tbody><tr className="align-top"><td className="px-3 py-4"><div className="flex items-center gap-3">{transaction.product && <Photo photo={transaction.product.photo} name={transaction.product.name} />}<div><p className="font-semibold">{transaction.product?.name ?? transaction.name}</p>{transaction.product && <p className="mt-1 text-xs text-[#756f63]">{transaction.product.id} · {transaction.product.purity}</p>}</div></div></td><td className="px-3 py-4">{quantity}</td><td className="px-3 py-4">{transaction.product ? `${num(transaction.product.gross)} g` : '—'}</td><td className="px-3 py-4">{transaction.product ? `${num(wastage)} g` : '—'}</td><td className="px-3 py-4">{transaction.product ? `${num(net)} g` : '—'}</td><td className="px-3 py-4 text-right font-semibold">{money(transaction.total)}</td></tr></tbody>
+        </table>
+      </section>
+      <section className="grid gap-5 sm:grid-cols-[1fr_minmax(240px,.8fr)]">
+        <div>{transaction.product && <><p className="mb-2 text-xs font-semibold uppercase tracking-[.14em] text-[#756f63]">Metal calculation</p><p className="text-sm">Net {num(net)} g + wastage {num(wastage)} g = <strong>{num(chargeableWeight)} g chargeable per unit</strong></p></>}
+          <div className="mt-4 rounded-lg bg-[#f8f6f1] p-3"><p className="text-xs font-semibold uppercase tracking-[.14em] text-[#756f63]">Payment history</p>{transaction.payments.length ? <ul className="mt-2 grid gap-1 text-sm">{transaction.payments.map((payment, index) => <li key={index} className="flex justify-between gap-3"><span>{dateLabel(payment.date)}</span><span>{money(payment.amount)}</span></li>)}</ul> : <p className="mt-2 text-sm text-[#756f63]">No payments recorded.</p>}</div>
+        </div>
+        <dl className="grid content-start gap-2 text-sm">{rows.map(([label, value]) => <div key={label} className="flex justify-between gap-4 text-[#5f5a50]"><dt>{label}</dt><dd className="text-right">{value}</dd></div>)}<div className="mt-1 flex justify-between border-t border-[#dedbd3] pt-3 font-semibold"><dt>Total</dt><dd>{money(transaction.total)}</dd></div><div className="flex justify-between text-[#5f5a50]"><dt>{isSale || transaction.kind === 'Expense' ? 'Paid' : 'Paid to supplier'}</dt><dd>{money(paid)}</dd></div><div className="flex justify-between rounded-lg bg-[#f8f2e3] px-3 py-2 font-semibold text-[#735516]"><dt>Balance due</dt><dd>{money(balance(transaction))}</dd></div></dl>
+      </section>
+      {!!transaction.history?.length && <section className="border-t border-[#dedbd3] pt-4"><p className="text-xs font-semibold uppercase tracking-[.14em] text-[#756f63]">Reminder history</p><ul className="mt-2 grid gap-1 text-sm">{transaction.history.map((entry, index) => <li key={index}>{entry}</li>)}</ul></section>}
+      <footer className="border-t border-[#dedbd3] pt-3 text-center text-xs text-[#756f63]">Thank you for your business.</footer>
+    </div>
+    <div className="mt-4 flex flex-wrap justify-end gap-2">{balance(transaction) > 0 && <button className={btn} onClick={onPayment}>Record payment</button>}<button className={primary} onClick={() => window.print()}>Print / Save PDF</button></div>
+  </>
+}
+
 function Billing({ customers, products, rates, submit }: { customers: Customer[]; products: Product[]; rates: Record<Purity, number>; submit: (t: Transaction) => boolean }) {
   const [metal, setMetal] = useState('Gold')
   const [productId, setProduct] = useState('')
-  const [values, setValues] = useState({ gross: '0', net: '0', wastage: '0', making: '0', other: '0', tax: '0', discount: '0', paid: '0', qty: '1' })
+  const [values, setValues] = useState({ gross: '', wastage: '', net: '', making: '0', other: '0', tax: '0', discount: '0', paid: '0', qty: '1' })
   const [photo, setPhoto] = useState<string>()
   const [error, setError] = useState('')
   const product = products.find(p => p.id === productId)
@@ -566,6 +614,18 @@ function Billing({ customers, products, rates, submit }: { customers: Customer[]
   const makingValue = round(round(chargeableMetal * n('making')) * n('qty'))
   const total = round(metalValue + makingValue + round(n('other')) + round(n('tax')) - round(n('discount')))
   const due = Math.max(0, round(total - n('paid')))
+  const updateWeight = (field: 'gross' | 'wastage' | 'net', value: string) => setValues(current => {
+    const next = { ...current, [field]: value }
+    if (field === 'gross') {
+      if (next.wastage !== '') next.net = String(round(Number(next.gross) - Number(next.wastage)))
+      else if (next.net !== '') next.wastage = String(round(Number(next.gross) - Number(next.net)))
+    } else if (field === 'wastage') {
+      if (next.gross !== '') next.net = String(round(Number(next.gross) - Number(next.wastage)))
+      else if (next.net !== '') next.gross = String(round(Number(next.net) + Number(next.wastage)))
+    } else if (next.gross !== '') next.wastage = String(round(Number(next.gross) - Number(next.net)))
+    else if (next.wastage !== '') next.gross = String(round(Number(next.net) + Number(next.wastage)))
+    return next
+  })
   const fields: [keyof typeof values, string][] = [['gross', 'Gross weight per unit (g)'], ['net', 'Net metal weight per unit (g)'], ['wastage', 'Wastage metal per unit (g)'], ['qty', 'Quantity'], ['making', 'Making charge / gram (NPR)'], ['other', 'Other charges (NPR)'], ['tax', 'Applicable taxes (NPR)'], ['discount', 'Discount (NPR)'], ['paid', 'Payment received (NPR)']]
   const create = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault()
@@ -574,15 +634,15 @@ function Billing({ customers, products, rates, submit }: { customers: Customer[]
     if (!customer || !product || n('net') <= 0 || n('net') > n('gross') || n('wastage') < 0 || total <= 0 || n('paid') > total || !Number.isInteger(n('qty')) || n('qty') < 1 || n('qty') > product.qty) { setError('Check customer, weights, available quantity and payment amount.'); return }
     const date = today()
     if (submit({ id: `INV-${uid()}`, date, kind: 'Sale', name: customer.name, customer: customer.id, total, cost: round(product.cost * n('qty')), product: { ...product, net: n('net'), gross: n('gross'), photo: photo ?? product.photo }, qty: n('qty'), due: due ? String(data.get('due') || '') : '', time: due ? String(data.get('time') || '') : '', rate, making: n('making'), wastage: round(n('wastage')), tax: round(n('tax')), discount: round(n('discount')), other: round(n('other')), payments: n('paid') > 0 ? [{ date, amount: round(n('paid')) }] : [] })) {
-      setProduct(''); setPhoto(undefined); setValues({ gross: '0', net: '0', wastage: '0', making: '0', other: '0', tax: '0', discount: '0', paid: '0', qty: '1' }); e.currentTarget.reset(); setError('')
+      setProduct(''); setPhoto(undefined); setValues({ gross: '', wastage: '', net: '', making: '0', other: '0', tax: '0', discount: '0', paid: '0', qty: '1' }); e.currentTarget.reset(); setError('')
     } else setError('The invoice could not be saved to the database.')
   }
   return <form onSubmit={create} className="grid items-start gap-4 xl:grid-cols-[1.75fr_1fr]"><section className={`${panel} p-4 sm:p-5`}><h2 className="mb-4 font-display text-xl font-semibold">Invoice details</h2><div className="grid gap-4 sm:grid-cols-2">
     <Field label="Customer"><select className={control} name="customer" required defaultValue=""><option value="">Select customer</option>{customers.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select></Field>
-    <Field label="Metal"><select className={control} value={metal} onChange={e => { setMetal(e.target.value); setProduct(''); setPhoto(undefined) }}><option>Gold</option><option>Silver</option></select></Field>
-    <Field label="Product and purity"><select className={control} required value={productId} onChange={e => { const item = products.find(p => p.id === e.target.value); setProduct(e.target.value); setPhoto(undefined); if (item) setValues(v => ({ ...v, gross: String(item.gross), net: String(item.net), wastage: '0', qty: '1' })) }}><option value="">Select in-stock product</option>{products.filter(p => p.qty > 0 && (metal === 'Silver' ? p.purity === 'Silver' : p.purity !== 'Silver')).map(p => <option key={p.id} value={p.id}>{p.name} · {p.purity} ({p.qty})</option>)}</select></Field>
+    <Field label="Metal"><select className={control} value={metal} onChange={e => { setMetal(e.target.value); setProduct(''); setPhoto(undefined); setValues(v => ({ ...v, gross: '', wastage: '', net: '' })) }}><option>Gold</option><option>Silver</option></select></Field>
+    <Field label="Product and purity"><select className={control} required value={productId} onChange={e => { const item = products.find(p => p.id === e.target.value); setProduct(e.target.value); setPhoto(undefined); if (item) { setValues(v => ({ ...v, gross: String(item.gross), wastage: String(round(item.gross - item.net)), net: String(item.net), qty: '1' })) } else { setValues(v => ({ ...v, gross: '', wastage: '', net: '' })) } }}><option value="">Select in-stock product</option>{products.filter(p => p.qty > 0 && (metal === 'Silver' ? p.purity === 'Silver' : p.purity !== 'Silver')).map(p => <option key={p.id} value={p.id}>{p.name} · {p.purity} ({p.qty})</option>)}</select></Field>
     <div className="flex items-end gap-2"><div className="flex-1"><Field label="Daily rate per gram"><input className={control} value={money(rate)} readOnly /></Field></div>{product && <Photo key={product.id} photo={product.photo} name={product.name} />}</div>
-    <div className="sm:col-span-2 rounded-xl border border-gold/20 bg-gold/[.035] p-3"><h3 className="mb-3 font-display text-lg font-semibold">Metal weight and wastage</h3><div className="grid gap-3 sm:grid-cols-3"><Field label="Gross weight per unit (g)"><input className={control} type="number" min={0.01} step="any" required value={values.gross} onChange={e => setValues(v => ({ ...v, gross: e.target.value }))} /></Field><Field label="Net metal weight per unit (g)"><input className={control} type="number" min={0.01} step="any" required value={values.net} onChange={e => setValues(v => ({ ...v, net: e.target.value }))} /></Field><Field label="Wastage metal per unit (g)"><input className={control} type="number" min={0} step="any" required value={values.wastage} onChange={e => setValues(v => ({ ...v, wastage: e.target.value }))} /></Field><Field label="Quantity"><input className={control} type="number" min={1} max={product?.qty} step={1} required value={values.qty} onChange={e => setValues(v => ({ ...v, qty: e.target.value }))} /></Field></div><p className="mt-2 text-xs text-muted">Wastage is added to net metal weight when calculating metal value and making charges.</p></div>
+    <div className="sm:col-span-2 rounded-xl border border-gold/20 bg-gold/[.035] p-3"><h3 className="mb-3 font-display text-lg font-semibold">Metal weight and wastage</h3><div className="grid gap-3 sm:grid-cols-4"><Field label="Gross weight per unit (g)"><input className={control} type="number" min={0.01} step="any" required value={values.gross} onChange={e => updateWeight('gross', e.target.value)} /></Field><Field label="Wastage metal per unit (g)"><input className={control} type="number" min={0} step="any" required value={values.wastage} onChange={e => updateWeight('wastage', e.target.value)} /></Field><Field label="Net metal weight per unit (g)"><input className={control} type="number" min={0} step="any" required value={values.net} onChange={e => updateWeight('net', e.target.value)} /></Field><Field label="Quantity"><input className={control} type="number" min={1} max={product?.qty} step={1} required value={values.qty} onChange={e => setValues(v => ({ ...v, qty: e.target.value }))} /></Field></div><p className="mt-2 text-xs text-muted">Enter any two weights to calculate the third: gross = wastage + net. Wastage is included in the charged metal weight.</p></div>
     {fields.filter(([key]) => !['gross', 'net', 'wastage', 'qty'].includes(key)).map(([key, label]) => <Field key={key} label={label}><input className={control} type="number" min={0} step="any" required value={values[key]} onChange={e => setValues(v => ({ ...v, [key]: e.target.value }))} /></Field>)}
     <div className="sm:col-span-2"><Field label="Product photo for this invoice (optional)"><div className="grid gap-2"><input type="file" name="productPhoto" className={`${control} py-2`} accept="image/jpeg,image/png,image/webp" onChange={event => { const file = event.currentTarget.files?.[0]; if (!file) { setPhoto(undefined); return }; void readPhoto(file).then(setPhoto).catch(photoError => setError(photoError instanceof Error ? photoError.message : 'Could not read product photo.')) }} />{product && <div className="flex items-center gap-3 text-xs text-muted"><Photo photo={photo ?? product.photo} name={product.name} /><span>{photo ? 'Invoice photo selected' : product.photo ? 'Using the catalog photo; choose a file to override it for this invoice.' : 'No photo selected.'}</span></div>}</div></Field></div>
     <Field label="Promised payment date"><Input name="due" type="date" value={relative(7)} /></Field><Field label="Reminder time"><Input name="time" type="time" value="10:00" /></Field>

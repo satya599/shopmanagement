@@ -2,7 +2,11 @@ node_modules/
 dist/
 build/
 .cache/
-.env*
+# Local environment files (keep safe templates trackable).
+.env
+.env.*
+!.env.example
+!.env.template
 .vite/
 vite.config.*.timestamp-*
 *.tsbuildinfo
@@ -19,3 +23,5 @@ logs/
 # beside it.
 /.plugins/
 /.opencode-skills/
+/.agents/skills/
+skills-lock.json
