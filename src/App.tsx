@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { balance, dateLabel, download, emptyState, money, num, purities, relative, removeSampleData, round, status, sum, today, uid, type Customer, type Product, type Purity, type State, type Transaction } from './ledger'
-
+import { supabase } from '../utils/supabase'
+import { loadWorkspaceState, saveWorkspaceState } from '../utils/database'
+import type { Session } from '@supabase/supabase-js'
 const icons = {
   grid: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
   users: 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2 M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8 M22 21v-2a4 4 0 0 0-3-4 M16 3a4 4 0 0 1 0 8',
@@ -131,10 +133,15 @@ function Photo({ photo, name }: { photo?: string; name: string }) {
   const [failed, fail] = useState(false)
   return photo && !failed ? <img src={photo} alt={name} onError={() => fail(true)} className="size-12 rounded-lg object-cover" /> : <span className="grid size-11 shrink-0 place-items-center rounded-lg bg-gold/10 text-gold"><Icon name="gem" /></span>
 }
-function readPhoto(file: FormDataEntryValue | null) {
-  return new Promise<string | undefined>((resolve, reject) => {
-    if (!(file instanceof File) || !file.size) return resolve(undefined)
-    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type) || file.size > 600_000) return reject(new Error('Choose a JPEG, PNG or WebP image under 600 KB.'))
+async function readPhoto(file: FormDataEntryValue | null): Promise<string | undefined> {
+  if (!(file instanceof File) || !file.size) return undefined
+  if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type) || file.size > 600_000) throw new Error('Choose a JPEG, PNG or WebP image under 600 KB.')
+  const bytes = new Uint8Array(await file.slice(0, 12).arrayBuffer())
+  const jpeg = file.type === 'image/jpeg' && bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff
+  const png = file.type === 'image/png' && bytes.length >= 8 && [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a].every((byte, index) => bytes[index] === byte)
+  const webp = file.type === 'image/webp' && bytes.length >= 12 && String.fromCharCode(...bytes.slice(0, 4)) === 'RIFF' && String.fromCharCode(...bytes.slice(8, 12)) === 'WEBP'
+  if (!jpeg && !png && !webp) throw new Error('The file contents do not match a supported JPEG, PNG or WebP image.')
+  return new Promise<string>((resolve, reject) => {
     const reader = new FileReader()
     reader.onload = () => resolve(String(reader.result))
     reader.onerror = () => reject(new Error('The image could not be read.'))
@@ -155,19 +162,119 @@ const salesGraph = (transactions: Transaction[], days: number, end = today()) =>
   return { labels: groups.map(group => new Date(`${group[0]}T12:00:00`).toLocaleDateString('en-GB', days === 7 ? { weekday: 'short' } : { day: 'numeric', month: 'short' })), series: (['Sale', 'Purchase'] as const).map((kind, i) => ({ name: `${kind}s`, color: i ? '#8d98ad' : '#dfbd62', values: groups.map(group => sum(transactions.filter(t => t.kind === kind && group.includes(t.date)), t => t.total)) })) }
 }
 
-export default function App() {
-  const [state, setState] = useState<State>(() => {
+const LOGIN_LIMIT_KEY = 'maruf-login-limit-v1'
+const LOGIN_WINDOW_MS = 15 * 60 * 1000
+const LOGIN_LOCK_MS = 15 * 60 * 1000
+const LOGIN_MAX_FAILURES = 5
+type LoginLimit = { count: number; startedAt: number; lockedUntil: number }
+function getLoginLimit(): LoginLimit {
+  try {
+    const stored = localStorage.getItem(LOGIN_LIMIT_KEY)
+    if (!stored) return { count: 0, startedAt: 0, lockedUntil: 0 }
+    const parsed = JSON.parse(stored) as Partial<LoginLimit>
+    if (typeof parsed.lockedUntil === 'number' && parsed.lockedUntil > Date.now()) return { count: Number(parsed.count) || LOGIN_MAX_FAILURES, startedAt: Number(parsed.startedAt) || Date.now(), lockedUntil: parsed.lockedUntil }
+    if (typeof parsed.startedAt === 'number' && Date.now() - parsed.startedAt < LOGIN_WINDOW_MS) return { count: Number(parsed.count) || 0, startedAt: parsed.startedAt, lockedUntil: 0 }
+    localStorage.removeItem(LOGIN_LIMIT_KEY)
+  } catch { /* Keep the form usable when browser storage is unavailable. */ }
+  return { count: 0, startedAt: 0, lockedUntil: 0 }
+}
+function recordLoginFailure(): LoginLimit {
+  const current = getLoginLimit()
+  const now = Date.now()
+  const next = now - current.startedAt < LOGIN_WINDOW_MS
+    ? { ...current, count: current.count + 1 }
+    : { count: 1, startedAt: now, lockedUntil: 0 }
+  if (next.count >= LOGIN_MAX_FAILURES) next.lockedUntil = now + LOGIN_LOCK_MS
+  try { localStorage.setItem(LOGIN_LIMIT_KEY, JSON.stringify(next)) } catch { /* Supabase Auth also applies server-side request limits. */ }
+  return next
+}
+function clearLoginFailures() {
+  try { localStorage.removeItem(LOGIN_LIMIT_KEY) } catch { /* Ignore unavailable browser storage. */ }
+}
+
+function AuthScreen() {
+  const [mode, setMode] = useState<'sign-in' | 'forgot'>('sign-in')
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState('')
+  const [error, setError] = useState('')
+  const [limit, setLimit] = useState<LoginLimit>(getLoginLimit)
+  useEffect(() => {
+    const timer = setInterval(() => setLimit(getLoginLimit()), 1000)
+    return () => clearInterval(timer)
+  }, [])
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    setBusy(true); setError(''); setMessage('')
     try {
-      const stored = localStorage.getItem('maruf-ledger-v2')
-      if (stored) return JSON.parse(stored) as State
-      const legacy = localStorage.getItem('maruf-ledger-v1')
-      if (!legacy) return emptyState()
-      const cleaned = removeSampleData(JSON.parse(legacy) as State)
-      localStorage.setItem('maruf-ledger-v2', JSON.stringify(cleaned))
-      localStorage.removeItem('maruf-ledger-v1')
-      return cleaned
-    } catch { return emptyState() }
-  })
+      if (mode === 'sign-in') {
+        if (limit.lockedUntil > Date.now()) {
+          setError('Too many failed attempts. Try again after the lockout ends.')
+          return
+        }
+        const { error: authError } = await supabase.auth.signInWithPassword({ email, password })
+        if (authError) {
+          const nextLimit = recordLoginFailure()
+          setLimit(nextLimit)
+          setError(nextLimit.lockedUntil > Date.now() ? 'Too many failed attempts. Sign-in is locked for 15 minutes.' : 'Sign-in failed. Check your email and password.')
+          return
+        }
+        clearLoginFailures()
+        setLimit({ count: 0, startedAt: 0, lockedUntil: 0 })
+      } else {
+        const { error: authError } = await supabase.auth.resetPasswordForEmail(email, { redirectTo: window.location.origin })
+        if (authError) throw authError
+        setMessage('If an account exists for that email, a password reset link has been sent.')
+      }
+    } catch (authError) { setError(authError instanceof Error ? authError.message : 'Authentication failed.') }
+    finally { setBusy(false) }
+  }
+  const locked = limit.lockedUntil > Date.now()
+  const minutes = Math.max(1, Math.ceil((limit.lockedUntil - Date.now()) / 60000))
+  return <main className="grid min-h-screen place-items-center px-4 py-10">
+    <section className={`${panel} w-full max-w-md p-6 sm:p-8`}>
+      <div className="mb-6 text-center"><span className="mx-auto mb-3 grid size-12 place-items-center rounded-xl border border-gold/35 bg-gold/10 text-gold"><Icon name="gem" size={24} /></span><h1 className="font-display text-2xl font-semibold">Maruf Jewellery Manager</h1><p className="mt-2 text-sm text-muted">Sign in to access the private database workspace.</p></div>
+      <form className="grid gap-4" onSubmit={submit}>
+        <Field label="Email"><input className={control} type="email" autoComplete="email" required value={email} onChange={event => setEmail(event.target.value)} /></Field>
+        {mode === 'sign-in' && <Field label="Password"><input className={control} type="password" autoComplete="current-password" required value={password} onChange={event => setPassword(event.target.value)} /></Field>}
+        {locked && mode === 'sign-in' && <p role="status" className="text-sm text-negative">Sign-in paused after repeated failures. Try again in about {minutes} minute{minutes === 1 ? '' : 's'}.</p>}
+        {error && <p role="alert" className="text-sm text-negative">{error}</p>}{message && <p role="status" className="text-sm text-positive">{message}</p>}
+        <button className={primary} disabled={busy || (locked && mode === 'sign-in')} type="submit">{busy ? 'Please wait…' : mode === 'sign-in' ? 'Sign in' : 'Send reset link'}</button>
+      </form>
+      <p className="mt-4 text-center text-sm text-muted"><button className="font-medium text-gold hover:text-[#f2d675]" type="button" onClick={() => { setMode(mode === 'sign-in' ? 'forgot' : 'sign-in'); setError(''); setMessage('') }}>{mode === 'sign-in' ? 'Forgot password?' : 'Back to sign in'}</button></p>
+    </section>
+  </main>
+}
+
+function UpdatePasswordScreen({ onComplete }: { onComplete: () => void }) {
+  const [password, setPassword] = useState('')
+  const [confirm, setConfirm] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [message, setMessage] = useState('')
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault(); setError(''); setMessage('')
+    if (password !== confirm) { setError('Passwords do not match.'); return }
+    setBusy(true)
+    const { error: updateError } = await supabase.auth.updateUser({ password })
+    setBusy(false)
+    if (updateError) { setError(updateError.message); return }
+    setMessage('Password updated. Opening your workspace…')
+    onComplete()
+  }
+  return <main className="grid min-h-screen place-items-center px-4 py-10"><section className={`${panel} w-full max-w-md p-6 sm:p-8`}><div className="mb-6 text-center"><span className="mx-auto mb-3 grid size-12 place-items-center rounded-xl border border-gold/35 bg-gold/10 text-gold"><Icon name="gem" size={24} /></span><h1 className="font-display text-2xl font-semibold">Choose a new password</h1><p className="mt-2 text-sm text-muted">Set a new password for your account.</p></div><form className="grid gap-4" onSubmit={submit}><Field label="New password"><input className={control} type="password" autoComplete="new-password" minLength={8} required value={password} onChange={event => setPassword(event.target.value)} /></Field><Field label="Confirm new password"><input className={control} type="password" autoComplete="new-password" minLength={8} required value={confirm} onChange={event => setConfirm(event.target.value)} /></Field>{error && <p role="alert" className="text-sm text-negative">{error}</p>}{message && <p role="status" className="text-sm text-positive">{message}</p>}<button className={primary} type="submit" disabled={busy}>{busy ? 'Updating…' : 'Update password'}</button></form></section></main>
+}
+
+export default function App() {
+  const [state, setState] = useState<State>(emptyState)
+  const [session, setSession] = useState<Session | null>(null)
+  const [recoveryMode, setRecoveryMode] = useState(false)
+  const [authLoading, setAuthLoading] = useState(true)
+  const [dbLoading, setDbLoading] = useState(true)
+  const [dbError, setDbError] = useState('')
+  const [dbRetry, setDbRetry] = useState(0)
+  const saveQueue = useRef<Promise<void>>(Promise.resolve())
   const [page, setPage] = useState<Page>('Dashboard')
   const [collapsed, collapse] = useState(false)
   const [mobile, openMobile] = useState(false)
@@ -180,16 +287,88 @@ export default function App() {
   const [reportStart, setReportStart] = useState(relative(-29))
   const [reportEnd, setReportEnd] = useState(today())
   const [search, setSearch] = useState('')
+  useEffect(() => { if (!toast) return; const timer = setTimeout(() => setToast(''), 4200); return () => clearTimeout(timer) }, [toast])
+
+  useEffect(() => {
+    let active = true
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, nextSession) => {
+      if (event === 'PASSWORD_RECOVERY') setRecoveryMode(true)
+      setSession(nextSession)
+      setDbLoading(Boolean(nextSession))
+      setAuthLoading(false)
+    })
+    void supabase.auth.getSession().then(({ data, error: sessionError }) => {
+      if (!active) return
+      if (sessionError) setDbError(sessionError.message)
+      setSession(data.session)
+      setDbLoading(Boolean(data.session))
+      setAuthLoading(false)
+    })
+    return () => { active = false; subscription.unsubscribe() }
+  }, [])
+
+  useEffect(() => {
+    if (recoveryMode) { setDbLoading(false); return }
+    if (!session) { setDbLoading(false); setState(emptyState()); return }
+    let active = true
+    setDbLoading(true)
+    setDbError('')
+    void (async () => {
+      try {
+        const { data: claimed, error: claimError } = await supabase.rpc('claim_workspace')
+        if (claimError) throw claimError
+        if (claimed !== true) throw new Error('This account is not configured as the workspace owner. Assign its Supabase Auth UID to workspace_settings.owner_id.')
+        let remoteState = await loadWorkspaceState()
+        const hasRemoteData = remoteState.customers.length + remoteState.products.length + remoteState.transactions.length + remoteState.rates.length > 0
+        if (!hasRemoteData) {
+          let localState: State | undefined
+          try {
+            const localJson = localStorage.getItem('maruf-ledger-v2') ?? localStorage.getItem('maruf-ledger-v1')
+            if (localJson) localState = removeSampleData(JSON.parse(localJson) as State)
+          } catch { localState = undefined }
+          if (localState) {
+            const hasLocalData = localState.customers.length + localState.products.length + localState.transactions.length + localState.rates.length > 0 || localState.language !== 'en' || !localState.reminders
+            if (hasLocalData) {
+              await saveWorkspaceState(localState)
+              remoteState = localState
+            }
+          }
+        }
+        if (active) setState(remoteState)
+        try { localStorage.removeItem('maruf-ledger-v1'); localStorage.removeItem('maruf-ledger-v2') } catch { /* Database is now the source of truth. */ }
+      } catch (loadError) {
+        if (active) setDbError(loadError instanceof Error ? loadError.message : 'Could not load the database workspace.')
+      } finally { if (active) setDbLoading(false) }
+    })()
+    return () => { active = false }
+  }, [session?.user.id, dbRetry, recoveryMode])
+
+  if (authLoading) return <div className="grid min-h-screen place-items-center text-sm text-muted">Checking your session…</div>
+  if (!session) return <AuthScreen />
+  if (recoveryMode) return <UpdatePasswordScreen onComplete={() => setRecoveryMode(false)} />
+  if (dbLoading) return <div className="grid min-h-screen place-items-center text-sm text-muted">Loading your database workspace…</div>
+  if (dbError) return <main className="grid min-h-screen place-items-center px-4"><section className={`${panel} w-full max-w-lg p-6`}><h1 className="font-display text-2xl font-semibold">Database connection issue</h1><p role="alert" className="mt-3 text-sm text-negative">{dbError}</p><p className="mt-3 text-sm text-muted">Confirm that the backend schema is installed in Supabase and that your account can claim the workspace.</p><div className="mt-5 flex flex-wrap justify-end gap-2"><button className={btn} onClick={() => void supabase.auth.signOut()}>Sign out</button><button className={primary} onClick={() => setDbRetry(value => value + 1)}>Retry connection</button></div></section></main>
+
   const { transactions, customers, products, rates } = state
   const currentRates = rates[0] ?? { date: '', time: '', values: { '24K': 0, '22K': 0, '18K': 0, Silver: 0 } }
   const hi = state.language === 'hi'
   const tr = (en: string, hindi: string) => hi ? hindi : en
   const pageTitle = (p: Page) => tr(p, nav.find(n => n[0] === p)?.[1] ?? p)
   const notify = (text: string) => setToast(text)
-  useEffect(() => { if (!toast) return; const timer = setTimeout(() => setToast(''), 4200); return () => clearTimeout(timer) }, [toast])
   const save = (next: State, message: string) => {
-    try { localStorage.setItem('maruf-ledger-v2', JSON.stringify(next)); setState(next); notify(message); return true }
-    catch { setError('Browser storage is full or unavailable. No changes were saved.'); notify('Changes could not be saved.'); return false }
+    const previous = state
+    setState(next)
+    notify('Saving to database…')
+    saveQueue.current = saveQueue.current.catch(() => undefined).then(async () => {
+      await saveWorkspaceState(next)
+      notify(message)
+    }).catch(saveError => {
+      setState(current => current === next ? previous : current)
+      const message = `Database save failed: ${saveError instanceof Error ? saveError.message : 'unknown error'}`
+      setError(message)
+      notify(message)
+    })
+    return true
   }
   const goto = (target: Page) => { setPage(target); setQuery(''); setFilter('All'); openMobile(false); window.scrollTo({ top: 0 }); }
   const show = (type: Modal['type'], id?: string) => { setError(''); setSearch(''); setModal({ type, id }) }
@@ -236,8 +415,9 @@ export default function App() {
     try {
       if (modal?.type === 'customer') {
         if (!s('name') || !s('phone')) throw new Error('Enter a customer name and mobile number.')
-        const item: Customer = { id: uid(), name: s('name'), phone: s('phone'), address: s('address'), photo: await readPhoto(f.get('photo')) }
-        if (save({ ...state, customers: [...customers, item] }, 'Customer added.')) close()
+        const item: Customer = { id: modal.id ?? uid(), name: s('name'), phone: s('phone'), address: s('address'), photo: (await readPhoto(f.get('photo'))) ?? person?.photo }
+        const nextCustomers = modal.id ? customers.map(customer => customer.id === modal.id ? item : customer) : [...customers, item]
+        if (save({ ...state, customers: nextCustomers }, modal.id ? 'Customer updated.' : 'Customer added.')) close()
       } else if (modal?.type === 'product') {
         if (!s('name') || n('net') > n('gross') || !Number.isInteger(n('qty'))) throw new Error('Enter a name, valid weights and a whole quantity.')
         const item: Product = { id: s('id') || `SKU-${uid()}`, name: s('name'), purity: s('purity') as Purity, gross: n('gross'), net: n('net'), cost: round(n('cost')), qty: n('qty'), photo: await readPhoto(f.get('photo')) }
@@ -301,7 +481,7 @@ export default function App() {
           <button type="button" className={`${btn} w-11 !px-0 text-muted sm:w-auto sm:!px-3`} aria-label="Search workspace" onClick={() => show('search')}><Icon name="search" size={17} /><span className="hidden sm:inline">{tr('Search', 'खोजें')}</span></button>
           <button type="button" className="relative grid size-11 place-items-center rounded-lg text-muted hover:bg-white/5 hover:text-gold" aria-label="Payment notifications" onClick={() => goto('Payment Reminders')}><Icon name="bell" />{state.reminders && dues.length > 0 && <span className="absolute right-2.5 top-2.5 size-2 rounded-full border border-ink bg-gold" />}</button>
           <span className="hidden h-7 w-px bg-line sm:block" />
-          <button type="button" className="flex min-h-11 items-center gap-2 rounded-lg px-1 text-left hover:bg-white/5" onClick={() => goto('Settings')} aria-label="Workspace settings"><span className="grid size-9 place-items-center rounded-full border border-gold/30 bg-gold/10 text-sm font-semibold text-gold">MJ</span><span className="hidden text-sm font-medium sm:block">Maruf Admin<span className="block text-xs font-normal text-muted">Local workspace</span></span><span className="hidden text-muted sm:block"><Icon name="down" size={14} /></span></button>
+          <button type="button" className="flex min-h-11 items-center gap-2 rounded-lg px-1 text-left hover:bg-white/5" onClick={() => void supabase.auth.signOut()} aria-label="Sign out"><span className="grid size-9 place-items-center rounded-full border border-gold/30 bg-gold/10 text-sm font-semibold text-gold">MJ</span><span className="hidden max-w-44 truncate text-sm font-medium sm:block">{session.user.email}<span className="block text-xs font-normal text-muted">Sign out</span></span></button>
         </div>
       </header>
       <main className="mx-auto max-w-[1680px] px-3 pt-5 pb-8 sm:px-7 sm:pt-6">
@@ -338,7 +518,7 @@ export default function App() {
           <div className="mb-5 flex flex-wrap items-center justify-between gap-3"><div><p className="mb-1 text-xs font-semibold tracking-[.16em] text-gold">MARUF JEWELLERY MANAGER</p><h1 className="font-display text-3xl font-semibold sm:text-4xl">{pageTitle(page)}</h1><p className="mt-2 text-sm text-muted">{descriptions[page]}</p></div>
             {page === 'Customers' && action('Add customer', () => show('customer'))}{page === 'Inventory' && action('Add product', () => show('product'))}{page === 'Purchases' && action('Record purchase', () => show('purchase'))}{page === 'Expenses' && action('Record expense', () => show('expense'))}{page === 'Sales' && action('New invoice', () => goto('Billing & Invoices'))}{page === 'Gold & Silver Rates' && action('Update rates', () => show('rates'))}
           </div>
-          {page === 'Customers' && <section className={panel}>{filterBar('Search customers…')}<Table heads={['Customer', 'Mobile', 'Address', 'Purchases', 'Outstanding', 'Profile']} rows={customers.filter(c => matches(c.name, c.phone, c.address)).map(c => [<div className="flex items-center gap-3"><Photo photo={c.photo} name={c.name} />{c.name}</div>, c.phone, c.address || '—', sales.filter(t => t.customer === c.id).length, money(sum(sales.filter(t => t.customer === c.id), balance)), <button type="button" className={btn} onClick={() => show('profile', c.id)}>View profile</button>])} /></section>}
+          {page === 'Customers' && <section className={panel}>{filterBar('Search customers…')}<Table heads={['Customer', 'Mobile', 'Address', 'Purchases', 'Outstanding', 'Actions']} rows={customers.filter(c => matches(c.name, c.phone, c.address)).map(c => [<div className="flex items-center gap-3"><Photo photo={c.photo} name={c.name} />{c.name}</div>, c.phone, c.address || '—', sales.filter(t => t.customer === c.id).length, money(sum(sales.filter(t => t.customer === c.id), balance)), <div className="flex gap-2"><button type="button" className={btn} onClick={() => show('profile', c.id)}>Profile</button><button type="button" className={btn} onClick={() => show('customer', c.id)}>Edit</button></div>])} /></section>}
           {page === 'Credit Ledger' && <section className={panel}>{filterBar('Search by customer or invoice…', ['Pending', 'Overdue', 'Paid'])}{ledgerTable(visibleTransactions(sales))}</section>}
           {page === 'Payment Reminders' && <section className={panel}>{filterBar('Search reminders…', ['Pending', 'Overdue', 'Paid'])}{ledgerTable(visibleTransactions(filter === 'Paid' ? sales.filter(t => t.due) : dues), true)}<div className="px-4 py-2">{link('Notification settings', () => goto('Settings'))}</div></section>}
           {page === 'Billing & Invoices' && <><Billing customers={customers} products={products} rates={currentRates.values} submit={(t) => {
@@ -349,14 +529,14 @@ export default function App() {
           {(page === 'Purchases' || page === 'Sales' || page === 'Expenses') && <section className={panel}>{filterBar('Search by name or reference…', ['Pending', 'Overdue', 'Paid'])}{transTable(visibleTransactions(page === 'Purchases' ? purchases : page === 'Sales' ? sales : expenses))}</section>}
           {page === 'Gold & Silver Rates' && <><div className="mb-4 grid grid-cols-2 gap-3 xl:grid-cols-4">{purities.map(p => <div key={p} className={`${panel} p-4`}><span className="text-sm text-muted">{p === 'Silver' ? p : `${p} Gold`} / gram</span><p className="my-2 text-xl font-semibold text-gold">{rates.length ? money(currentRates.values[p]) : 'Not set'}</p><span className="text-sm text-muted">{rates.length ? `${dateLabel(currentRates.date)} · ${currentRates.time}` : 'Add your current rate'}</span></div>)}</div><Chart title="Historical metal rates" subtitle="Gold and silver prices per gram" labels={[...rates].slice(0, 6).reverse().map(r => new Date(`${r.date}T12:00`).toLocaleDateString('en-GB', { month: 'short', day: 'numeric' }))} series={purities.map((p, i) => ({ name: p, color: ['#e0bd60', '#c28e5c', '#77c998', '#a6b4ce'][i], values: [...rates].slice(0, 6).reverse().map(r => r.values[p]) }))} /><section className={`${panel} mt-4`}><h2 className="p-4 font-display text-xl">Rate history</h2><Table heads={['Effective date', 'Time', ...purities]} rows={rates.map(r => [dateLabel(r.date), r.time, ...purities.map(p => money(r.values[p]))])} /></section></>}
           {page === 'Reports & Analytics' && <div className="grid gap-4"><section className={`${panel} flex flex-wrap items-end gap-3 p-4`}><Field label="From"><input aria-label="From date" className={control} type="date" value={reportStart} max={reportEnd} onChange={e => e.target.value && setReportStart(e.target.value)} /></Field><Field label="To"><input aria-label="To date" className={control} type="date" value={reportEnd} min={reportStart} onChange={e => e.target.value && setReportEnd(e.target.value)} /></Field><div className="flex flex-wrap gap-2">{[1, 7, 30].map((n, i) => <button key={n} className={btn} onClick={() => { setReportStart(relative(1 - n)); setReportEnd(today()) }}>{['Daily', 'Weekly', 'Monthly'][i]}</button>)}</div><button className={btn} onClick={() => download('maruf-report', [['Metric', 'NPR'], ...reportRows, [], ['Reference', 'Date', 'Type', 'Name', 'Total NPR'], ...report.map(t => [t.id, t.date, t.kind, t.name, t.total])])}><Icon name="export" size={16} />Excel CSV</button><button className={primary} onClick={() => show('report')}>Print / PDF</button></section><Chart title="Business performance" subtitle="Sales and purchases for the selected period" {...salesGraph(report, reportDays, reportEnd)} /><section className={panel}><Table heads={['Metric', 'NPR']} rows={reportRows.map(([label, value]) => [label, money(value)])} /></section><section className={panel}><h2 className="p-4 font-display text-xl">Transaction details</h2>{transTable(report)}</section></div>}
-          {page === 'Settings' && <section className={`${panel} grid max-w-2xl gap-5 p-5`}><h2 className="font-display text-xl font-semibold">{tr('Workspace preferences', 'कार्यक्षेत्र की प्राथमिकताएँ')}</h2><Field label={tr('Interface language', 'इंटरफ़ेस भाषा')}><select className={control} value={state.language} onChange={e => save({ ...state, language: e.target.value as State['language'] }, 'Language preference saved.')}><option value="en">English</option><option value="hi">हिन्दी</option></select></Field><label className="flex min-h-11 items-center justify-between gap-4 text-sm"><span>Show in-app payment alerts<span className="block text-muted">Alerts appear only when this workspace is open.</span></span><input type="checkbox" className="size-5 accent-gold" checked={state.reminders} onChange={e => save({ ...state, reminders: e.target.checked }, 'Reminder preference saved.')} /></label><div className="rounded-lg border border-gold/20 bg-gold/5 p-4 text-sm text-muted"><strong className="block text-gold">Browser storage · NPR</strong>Records and uploaded images are currently stored in this browser. The PostgreSQL schema is in the backend directory; cloud synchronization is not connected yet.</div></section>}
+          {page === 'Settings' && <section className={`${panel} grid max-w-2xl gap-5 p-5`}><h2 className="font-display text-xl font-semibold">{tr('Workspace preferences', 'कार्यक्षेत्र की प्राथमिकताएँ')}</h2><Field label={tr('Interface language', 'इंटरफ़ेस भाषा')}><select className={control} value={state.language} onChange={e => save({ ...state, language: e.target.value as State['language'] }, 'Language preference saved.')}><option value="en">English</option><option value="hi">हिन्दी</option></select></Field><label className="flex min-h-11 items-center justify-between gap-4 text-sm"><span>Show in-app payment alerts<span className="block text-muted">Alerts appear only when this workspace is open.</span></span><input type="checkbox" className="size-5 accent-gold" checked={state.reminders} onChange={e => save({ ...state, reminders: e.target.checked }, 'Reminder preference saved.')} /></label><div className="rounded-lg border border-gold/20 bg-gold/5 p-4 text-sm text-muted"><strong className="block text-gold">Supabase database · NPR</strong>Customer, inventory, transaction, payment, rate and preference records are saved to the signed-in workspace.</div></section>}
         </>}
-        <footer className="mt-6 flex flex-wrap justify-between gap-2 border-t border-line pt-4 text-sm text-muted"><span>MARUF JEWELLERY MANAGER</span><span>Browser storage · Nepalese Rupees (NPR)</span></footer>
+        <footer className="mt-6 flex flex-wrap justify-between gap-2 border-t border-line pt-4 text-sm text-muted"><span>MARUF JEWELLERY MANAGER</span><span>Supabase database · Nepalese Rupees (NPR)</span></footer>
       </main>
     </div>
     {toast && <div role="status" className="fixed right-4 bottom-4 z-50 flex max-w-[calc(100%-2rem)] items-center gap-2 rounded-xl border border-gold/35 bg-panel px-4 py-3 text-sm text-cream shadow-xl"><span className="text-gold"><Icon name="bell" size={16} /></span>{toast}</div>}
-    {modal && <ModalShell key={`${modal.type}-${modal.id}`} title={{ customer: 'Add customer', product: 'Add product', purchase: 'Record purchase', expense: 'Record expense', rates: 'Update metal rates', profile: 'Customer profile', invoice: 'Transaction details', payment: 'Record payment', reschedule: 'Reschedule reminder', stock: 'Adjust stock', search: 'Search workspace', report: 'Business report' }[modal.type]} close={close}>
-      {modal.type === 'customer' && form(<><Field label="Full name"><Input name="name" /></Field><Field label="Mobile number"><Input name="phone" type="tel" /></Field><Field label="Address"><Input name="address" required={false} /></Field><Field label="Photograph (optional)"><input type="file" name="photo" className={`${control} py-2`} accept="image/jpeg,image/png,image/webp" /></Field></>, 'Add customer')}
+    {modal && <ModalShell key={`${modal.type}-${modal.id}`} title={modal.type === 'customer' ? (modal.id ? 'Edit customer' : 'Add customer') : { product: 'Add product', purchase: 'Record purchase', expense: 'Record expense', rates: 'Update metal rates', profile: 'Customer profile', invoice: 'Transaction details', payment: 'Record payment', reschedule: 'Reschedule reminder', stock: 'Adjust stock', search: 'Search workspace', report: 'Business report' }[modal.type]} close={close}>
+      {modal.type === 'customer' && form(<><Field label="Full name"><Input name="name" value={person?.name} /></Field><Field label="Mobile number"><Input name="phone" type="tel" value={person?.phone} /></Field><Field label="Address"><Input name="address" required={false} value={person?.address} /></Field><Field label="Photograph (optional)"><input type="file" name="photo" className={`${control} py-2`} accept="image/jpeg,image/png,image/webp" /></Field></>, modal.id ? 'Save customer' : 'Add customer')}
       {modal.type === 'product' && form(<><Field label="Product name"><Input name="name" /></Field><Field label="Product ID (optional)"><Input name="id" required={false} /></Field><Field label="Purity"><select name="purity" className={control}>{purities.map(p => <option key={p}>{p}</option>)}</select></Field><Field label="Quantity"><Input name="qty" type="number" min={0} /></Field><Field label="Gross weight (g)"><Input name="gross" type="number" min={0.01} /></Field><Field label="Net weight (g)"><Input name="net" type="number" min={0.01} /></Field><Field label="Purchase cost per unit (NPR)"><Input name="cost" type="number" min={0} /></Field><Field label="Photograph (optional)"><input type="file" name="photo" className={`${control} py-2`} accept="image/jpeg,image/png,image/webp" /></Field></>, 'Add product')}
       {modal.type === 'stock' && stock && form(<><p className="text-sm text-muted sm:col-span-2">{stock.name} · {stock.id}. Set the quantity on hand after a return, count or adjustment. This does not refund or change an invoice.</p><Field label="New quantity"><Input name="qty" type="number" min={0} value={stock.qty} /></Field></>, 'Save quantity')}
       {modal.type === 'purchase' && form(<><Field label="Supplier name"><Input name="name" /></Field><Field label="Purchase invoice (optional)"><Input name="invoice" required={false} /></Field><Field label="Product"><select name="product" className={control} required><option value="">Select product</option>{products.map(p => <option key={p.id} value={p.id}>{p.name} · {p.purity} · {p.net} g</option>)}</select></Field><Field label="Quantity"><Input name="qty" type="number" min={1} value={1} /></Field><Field label="Purchase rate / g (NPR)"><Input name="rate" type="number" min={0} /></Field><Field label="Making charge / g (NPR)"><Input name="making" type="number" min={0} value={0} /></Field><Field label="Amount paid (NPR)"><Input name="paid" type="number" min={0} value={0} /></Field><Field label="Date"><Input name="date" type="date" value={today()} /></Field><Field label="Due date (optional)"><Input name="due" type="date" required={false} /></Field></>, 'Record purchase')}
@@ -365,7 +545,7 @@ export default function App() {
       {modal.type === 'payment' && selected && form(<><p className="text-sm text-muted sm:col-span-2">{selected.name} · {selected.id} · {money(balance(selected))} outstanding. Enter the full balance to mark this invoice paid.</p><Field label="Payment amount (NPR)"><Input name="amount" type="number" min={0.01} value={balance(selected)} /></Field><Field label="Payment date"><Input name="date" type="date" value={today()} /></Field></>, 'Record payment')}
       {modal.type === 'reschedule' && selected && form(<><p className="text-sm text-muted sm:col-span-2">{selected.name} · {money(balance(selected))} outstanding</p><Field label="New due date"><Input name="date" type="date" value={selected.due || today()} /></Field><Field label="Reminder time"><Input name="time" type="time" value={selected.time || '10:00'} /></Field></>, 'Reschedule')}
       {modal.type === 'profile' && person && <><div className="mb-4 flex items-center gap-3"><Photo photo={person.photo} name={person.name} /><div><h3 className="font-display text-xl">{person.name}</h3><p className="text-sm text-muted">{person.phone} · {person.address || 'No address'}</p></div></div><p className="mb-4 text-sm text-gold">Outstanding: {money(sum(sales.filter(t => t.customer === person.id), balance))}</p><h3 className="mb-2 font-display text-lg">Purchases & credit history</h3>{transTable(sales.filter(t => t.customer === person.id))}<h3 className="my-2 font-display text-lg">Payment history</h3><Table heads={['Invoice', 'Date', 'Payment']} rows={sales.filter(t => t.customer === person.id).flatMap(t => t.payments.map(p => [t.id, dateLabel(p.date), money(p.amount)]))} /><div className="mt-4"><button className={btn} onClick={() => download(`statement-${person.id}`, [['Invoice', 'Date', 'Billed NPR', 'Paid NPR', 'Outstanding NPR'], ...sales.filter(t => t.customer === person.id).map(t => [t.id, t.date, t.total, t.total - balance(t), balance(t)])])}><Icon name="export" size={16} />Export statement CSV</button></div></>}
-      {modal.type === 'invoice' && selected && <><div data-print className="grid gap-3"><div className="border-b border-line pb-3"><p className="font-display text-2xl font-semibold text-gold print:text-black">MARUF JEWELLERY</p><p className="text-sm">{selected.kind} · {selected.id} · {dateLabel(selected.date)}</p></div><div className="text-sm"><strong>{selected.name}</strong>{customers.filter(c => c.id === selected.customer).map(c => <p key={c.id}>{c.phone}{c.address ? ` · ${c.address}` : ''}</p>)}</div>{selected.product && <div className="flex items-center gap-3 text-sm"><Photo photo={selected.product.photo} name={selected.product.name} /><div><strong>{selected.product.name}</strong><p>{selected.product.id} · {selected.product.purity} · Qty {selected.qty} · Gross {num(selected.product.gross)} g · Net {num(selected.product.net)} g · Stone/non-metal {num(round(selected.product.gross - selected.product.net))} g per unit</p></div></div>}<dl className="grid grid-cols-2 gap-2 border-y border-line py-3 text-sm">{(selected.product ? [['Metal rate per gram', money(selected.rate ?? 0)], ['Making charge per gram', money(selected.making ?? 0)], ['Metal value', money(round(selected.product.net * (selected.rate ?? 0)) * (selected.qty ?? 1))], ['Making charges', money(round(selected.product.net * (selected.making ?? 0)) * (selected.qty ?? 1))], ['Other charges', money(selected.other ?? 0)], ['Tax', money(selected.tax ?? 0)], ['Discount', money(selected.discount ?? 0)]] : []).concat([['Total', money(selected.total)], ['Payments received / made', money(selected.total - balance(selected))], ['Outstanding balance', money(balance(selected))], ['Due date', dateLabel(selected.due)]]).map(([label, value]) => <div key={label}><dt>{label}</dt><dd className="font-semibold">{value}</dd></div>)}</dl><h3 className="font-display text-lg">Payment history</h3>{selected.payments.length ? <ul className="grid gap-1 text-sm">{selected.payments.map((p, i) => <li key={i}>{dateLabel(p.date)} · {money(p.amount)}</li>)}</ul> : <p className="text-sm">No payments recorded.</p>}{!!selected.history?.length && <><h3 className="font-display text-lg">Reminder history</h3><ul className="grid gap-1 text-sm">{selected.history.map((entry, i) => <li key={i}>{entry}</li>)}</ul></>}</div><div className="mt-4 flex flex-wrap justify-end gap-2">{balance(selected) > 0 && <button className={btn} onClick={() => show('payment', selected.id)}>Record payment</button>}<button className={primary} onClick={() => window.print()}>Print / Save PDF</button></div></>}
+      {modal.type === 'invoice' && selected && <><div data-print className="grid gap-3"><div className="border-b border-line pb-3"><p className="font-display text-2xl font-semibold text-gold print:text-black">MARUF JEWELLERY</p><p className="text-sm">{selected.kind} · {selected.id} · {dateLabel(selected.date)}</p></div><div className="text-sm"><strong>{selected.name}</strong>{customers.filter(c => c.id === selected.customer).map(c => <p key={c.id}>{c.phone}{c.address ? ` · ${c.address}` : ''}</p>)}</div>{selected.product && <div className="flex items-center gap-3 text-sm"><Photo photo={selected.product.photo} name={selected.product.name} /><div><strong>{selected.product.name}</strong><p>{selected.product.id} · {selected.product.purity} · Qty {selected.qty} · Gross {num(selected.product.gross)} g · Net {num(selected.product.net)} g · Wastage {num(selected.wastage ?? 0)} g · Chargeable {num(selected.product.net + (selected.wastage ?? 0))} g · Stone/non-metal {num(round(selected.product.gross - selected.product.net))} g per unit</p></div></div>}<dl className="grid grid-cols-2 gap-2 border-y border-line py-3 text-sm">{(selected.product ? [['Metal rate per gram', money(selected.rate ?? 0)], ['Making charge per gram', money(selected.making ?? 0)], ['Metal value', money(round((selected.product.net + (selected.wastage ?? 0)) * (selected.rate ?? 0)) * (selected.qty ?? 1))], ['Making charges', money(round((selected.product.net + (selected.wastage ?? 0)) * (selected.making ?? 0)) * (selected.qty ?? 1))], ['Other charges', money(selected.other ?? 0)], ['Tax', money(selected.tax ?? 0)], ['Discount', money(selected.discount ?? 0)]] : []).concat([['Total', money(selected.total)], ['Payments received / made', money(selected.total - balance(selected))], ['Outstanding balance', money(balance(selected))], ['Due date', dateLabel(selected.due)]]).map(([label, value]) => <div key={label}><dt>{label}</dt><dd className="font-semibold">{value}</dd></div>)}</dl><h3 className="font-display text-lg">Payment history</h3>{selected.payments.length ? <ul className="grid gap-1 text-sm">{selected.payments.map((p, i) => <li key={i}>{dateLabel(p.date)} · {money(p.amount)}</li>)}</ul> : <p className="text-sm">No payments recorded.</p>}{!!selected.history?.length && <><h3 className="font-display text-lg">Reminder history</h3><ul className="grid gap-1 text-sm">{selected.history.map((entry, i) => <li key={i}>{entry}</li>)}</ul></>}</div><div className="mt-4 flex flex-wrap justify-end gap-2">{balance(selected) > 0 && <button className={btn} onClick={() => show('payment', selected.id)}>Record payment</button>}<button className={primary} onClick={() => window.print()}>Print / Save PDF</button></div></>}
       {modal.type === 'report' && <><div data-print><h2 className="mb-2 font-display text-2xl">MARUF JEWELLERY · Business report</h2><p className="mb-3 text-sm">{dateLabel(reportStart)} – {dateLabel(reportEnd)}</p><dl className="grid gap-2 text-sm">{reportRows.map(([label, value]) => <div key={label} className="flex justify-between gap-3"><dt>{label}</dt><dd>{money(value)}</dd></div>)}</dl></div><div className="mt-4 flex justify-end"><button className={primary} onClick={() => window.print()}>Print / Save PDF</button></div></>}
       {modal.type === 'search' && <><input autoFocus aria-label="Search pages, customers and invoices" className={control} placeholder="Search pages, customers and invoices…" value={search} onChange={e => setSearch(e.target.value)} /><div className="mt-3 grid gap-1">{(() => { const q = search.toLowerCase().trim(); const links = nav.filter(n => `${n[0]} ${n[1]}`.toLowerCase().includes(q)).slice(0, 5).map(n => ({ label: pageTitle(n[0]), click: () => { close(); goto(n[0]) } })); const names = q ? customers.filter(c => c.name.toLowerCase().includes(q)).slice(0, 4).map(c => ({ label: c.name, click: () => show('profile', c.id) })) : []; const ids = q ? transactions.filter(t => t.id.toLowerCase().includes(q)).slice(0, 4).map(t => ({ label: `${t.id} · ${t.name}`, click: () => show('invoice', t.id) })) : []; const results = [...links, ...names, ...ids]; return results.length ? results.map(r => <button key={r.label} className={`${btn} justify-between`} onClick={r.click}>{r.label}<Icon name="arrow" size={16} /></button>) : <Empty>No results found.</Empty> })()}</div></>}
     </ModalShell>}
@@ -375,32 +555,36 @@ export default function App() {
 function Billing({ customers, products, rates, submit }: { customers: Customer[]; products: Product[]; rates: Record<Purity, number>; submit: (t: Transaction) => boolean }) {
   const [metal, setMetal] = useState('Gold')
   const [productId, setProduct] = useState('')
-  const [values, setValues] = useState({ gross: '0', net: '0', making: '0', other: '0', tax: '0', discount: '0', paid: '0', qty: '1' })
+  const [values, setValues] = useState({ gross: '0', net: '0', wastage: '0', making: '0', other: '0', tax: '0', discount: '0', paid: '0', qty: '1' })
+  const [photo, setPhoto] = useState<string>()
   const [error, setError] = useState('')
   const product = products.find(p => p.id === productId)
   const n = (key: keyof typeof values) => Number(values[key])
   const rate = product ? rates[product.purity] : 0
-  const metalValue = round(round(n('net') * rate) * n('qty'))
-  const makingValue = round(round(n('net') * n('making')) * n('qty'))
+  const chargeableMetal = n('net') + n('wastage')
+  const metalValue = round(round(chargeableMetal * rate) * n('qty'))
+  const makingValue = round(round(chargeableMetal * n('making')) * n('qty'))
   const total = round(metalValue + makingValue + round(n('other')) + round(n('tax')) - round(n('discount')))
   const due = Math.max(0, round(total - n('paid')))
-  const fields: [keyof typeof values, string][] = [['gross', 'Gross weight per unit (g)'], ['net', 'Net metal weight per unit (g)'], ['qty', 'Quantity'], ['making', 'Making charge / gram (NPR)'], ['other', 'Other charges (NPR)'], ['tax', 'Applicable taxes (NPR)'], ['discount', 'Discount (NPR)'], ['paid', 'Payment received (NPR)']]
+  const fields: [keyof typeof values, string][] = [['gross', 'Gross weight per unit (g)'], ['net', 'Net metal weight per unit (g)'], ['wastage', 'Wastage metal per unit (g)'], ['qty', 'Quantity'], ['making', 'Making charge / gram (NPR)'], ['other', 'Other charges (NPR)'], ['tax', 'Applicable taxes (NPR)'], ['discount', 'Discount (NPR)'], ['paid', 'Payment received (NPR)']]
   const create = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault()
     const data = new FormData(e.currentTarget)
     const customer = customers.find(c => c.id === data.get('customer'))
-    if (!customer || !product || n('net') <= 0 || n('net') > n('gross') || total <= 0 || n('paid') > total || !Number.isInteger(n('qty')) || n('qty') < 1 || n('qty') > product.qty) { setError('Check customer, weights, available quantity and payment amount.'); return }
+    if (!customer || !product || n('net') <= 0 || n('net') > n('gross') || n('wastage') < 0 || total <= 0 || n('paid') > total || !Number.isInteger(n('qty')) || n('qty') < 1 || n('qty') > product.qty) { setError('Check customer, weights, available quantity and payment amount.'); return }
     const date = today()
-    if (submit({ id: `INV-${uid()}`, date, kind: 'Sale', name: customer.name, customer: customer.id, total, cost: round(product.cost * n('qty')), product: { ...product, net: n('net'), gross: n('gross') }, qty: n('qty'), due: due ? String(data.get('due') || '') : '', time: due ? String(data.get('time') || '') : '', rate, making: n('making'), tax: round(n('tax')), discount: round(n('discount')), other: round(n('other')), payments: n('paid') > 0 ? [{ date, amount: round(n('paid')) }] : [] })) {
-      setProduct(''); setValues({ gross: '0', net: '0', making: '0', other: '0', tax: '0', discount: '0', paid: '0', qty: '1' }); e.currentTarget.reset(); setError('')
-    } else setError('The invoice could not be saved in this browser.')
+    if (submit({ id: `INV-${uid()}`, date, kind: 'Sale', name: customer.name, customer: customer.id, total, cost: round(product.cost * n('qty')), product: { ...product, net: n('net'), gross: n('gross'), photo: photo ?? product.photo }, qty: n('qty'), due: due ? String(data.get('due') || '') : '', time: due ? String(data.get('time') || '') : '', rate, making: n('making'), wastage: round(n('wastage')), tax: round(n('tax')), discount: round(n('discount')), other: round(n('other')), payments: n('paid') > 0 ? [{ date, amount: round(n('paid')) }] : [] })) {
+      setProduct(''); setPhoto(undefined); setValues({ gross: '0', net: '0', wastage: '0', making: '0', other: '0', tax: '0', discount: '0', paid: '0', qty: '1' }); e.currentTarget.reset(); setError('')
+    } else setError('The invoice could not be saved to the database.')
   }
   return <form onSubmit={create} className="grid items-start gap-4 xl:grid-cols-[1.75fr_1fr]"><section className={`${panel} p-4 sm:p-5`}><h2 className="mb-4 font-display text-xl font-semibold">Invoice details</h2><div className="grid gap-4 sm:grid-cols-2">
     <Field label="Customer"><select className={control} name="customer" required defaultValue=""><option value="">Select customer</option>{customers.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select></Field>
-    <Field label="Metal"><select className={control} value={metal} onChange={e => { setMetal(e.target.value); setProduct('') }}><option>Gold</option><option>Silver</option></select></Field>
-    <Field label="Product and purity"><select className={control} required value={productId} onChange={e => { const item = products.find(p => p.id === e.target.value); setProduct(e.target.value); if (item) setValues(v => ({ ...v, gross: String(item.gross), net: String(item.net), qty: '1' })) }}><option value="">Select in-stock product</option>{products.filter(p => p.qty > 0 && (metal === 'Silver' ? p.purity === 'Silver' : p.purity !== 'Silver')).map(p => <option key={p.id} value={p.id}>{p.name} · {p.purity} ({p.qty})</option>)}</select></Field>
+    <Field label="Metal"><select className={control} value={metal} onChange={e => { setMetal(e.target.value); setProduct(''); setPhoto(undefined) }}><option>Gold</option><option>Silver</option></select></Field>
+    <Field label="Product and purity"><select className={control} required value={productId} onChange={e => { const item = products.find(p => p.id === e.target.value); setProduct(e.target.value); setPhoto(undefined); if (item) setValues(v => ({ ...v, gross: String(item.gross), net: String(item.net), wastage: '0', qty: '1' })) }}><option value="">Select in-stock product</option>{products.filter(p => p.qty > 0 && (metal === 'Silver' ? p.purity === 'Silver' : p.purity !== 'Silver')).map(p => <option key={p.id} value={p.id}>{p.name} · {p.purity} ({p.qty})</option>)}</select></Field>
     <div className="flex items-end gap-2"><div className="flex-1"><Field label="Daily rate per gram"><input className={control} value={money(rate)} readOnly /></Field></div>{product && <Photo key={product.id} photo={product.photo} name={product.name} />}</div>
-    {fields.map(([key, label]) => <Field key={key} label={label}><input className={control} type="number" min={key === 'qty' ? 1 : 0} max={key === 'qty' ? product?.qty : undefined} step={key === 'qty' ? 1 : 'any'} required value={values[key]} onChange={e => setValues(v => ({ ...v, [key]: e.target.value }))} /></Field>)}
+    <div className="sm:col-span-2 rounded-xl border border-gold/20 bg-gold/[.035] p-3"><h3 className="mb-3 font-display text-lg font-semibold">Metal weight and wastage</h3><div className="grid gap-3 sm:grid-cols-3"><Field label="Gross weight per unit (g)"><input className={control} type="number" min={0.01} step="any" required value={values.gross} onChange={e => setValues(v => ({ ...v, gross: e.target.value }))} /></Field><Field label="Net metal weight per unit (g)"><input className={control} type="number" min={0.01} step="any" required value={values.net} onChange={e => setValues(v => ({ ...v, net: e.target.value }))} /></Field><Field label="Wastage metal per unit (g)"><input className={control} type="number" min={0} step="any" required value={values.wastage} onChange={e => setValues(v => ({ ...v, wastage: e.target.value }))} /></Field><Field label="Quantity"><input className={control} type="number" min={1} max={product?.qty} step={1} required value={values.qty} onChange={e => setValues(v => ({ ...v, qty: e.target.value }))} /></Field></div><p className="mt-2 text-xs text-muted">Wastage is added to net metal weight when calculating metal value and making charges.</p></div>
+    {fields.filter(([key]) => !['gross', 'net', 'wastage', 'qty'].includes(key)).map(([key, label]) => <Field key={key} label={label}><input className={control} type="number" min={0} step="any" required value={values[key]} onChange={e => setValues(v => ({ ...v, [key]: e.target.value }))} /></Field>)}
+    <div className="sm:col-span-2"><Field label="Product photo for this invoice (optional)"><div className="grid gap-2"><input type="file" name="productPhoto" className={`${control} py-2`} accept="image/jpeg,image/png,image/webp" onChange={event => { const file = event.currentTarget.files?.[0]; if (!file) { setPhoto(undefined); return }; void readPhoto(file).then(setPhoto).catch(photoError => setError(photoError instanceof Error ? photoError.message : 'Could not read product photo.')) }} />{product && <div className="flex items-center gap-3 text-xs text-muted"><Photo photo={photo ?? product.photo} name={product.name} /><span>{photo ? 'Invoice photo selected' : product.photo ? 'Using the catalog photo; choose a file to override it for this invoice.' : 'No photo selected.'}</span></div>}</div></Field></div>
     <Field label="Promised payment date"><Input name="due" type="date" value={relative(7)} /></Field><Field label="Reminder time"><Input name="time" type="time" value="10:00" /></Field>
-  </div></section><section className={`${panel} p-4 sm:p-5`}><h2 className="mb-4 font-display text-xl font-semibold">Invoice summary</h2><dl className="grid gap-3 text-sm">{[['Stone / non-metal weight per unit', `${num(Math.max(0, round(n('gross') - n('net'))))} g`], ['Metal value', money(metalValue)], ['Making charges', money(makingValue)], ['Other charges', money(n('other'))], ['Tax', money(n('tax'))], ['Discount', money(n('discount'))], ['Grand total', money(total)], ['Payment received', money(n('paid'))], ['Remaining balance', money(due)]].map(([k, v], i) => <div key={k} className={`flex justify-between gap-3 ${i === 6 || i === 8 ? 'border-t border-line pt-3 font-semibold text-gold' : 'text-muted'}`}><dt>{k}</dt><dd className="shrink-0">{v}</dd></div>)}</dl>{error && <p role="alert" className="mt-3 text-sm text-negative">{error}</p>}<button className={`${primary} mt-5 w-full`} type="submit"><Icon name="bill" size={17} />Issue invoice</button></section></form>
+  </div></section><section className={`${panel} p-4 sm:p-5`}><h2 className="mb-4 font-display text-xl font-semibold">Invoice summary</h2><dl className="grid gap-3 text-sm">{[['Stone / non-metal weight per unit', `${num(Math.max(0, round(n('gross') - n('net'))))} g`], ['Net metal weight', `${num(n('net'))} g`], ['Wastage metal', `${num(n('wastage'))} g`], ['Chargeable metal weight', `${num(chargeableMetal)} g`], ['Metal value', money(metalValue)], ['Making charges', money(makingValue)], ['Other charges', money(n('other'))], ['Tax', money(n('tax'))], ['Discount', money(n('discount'))], ['Grand total', money(total)], ['Payment received', money(n('paid'))], ['Remaining balance', money(due)]].map(([k, v], i) => <div key={k} className={`flex justify-between gap-3 ${i === 9 || i === 11 ? 'border-t border-line pt-3 font-semibold text-gold' : 'text-muted'}`}><dt>{k}</dt><dd className="shrink-0">{v}</dd></div>)}</dl>{error && <p role="alert" className="mt-3 text-sm text-negative">{error}</p>}<button className={`${primary} mt-5 w-full`} type="submit"><Icon name="bill" size={17} />Issue invoice</button></section></form>
 }

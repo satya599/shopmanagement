@@ -26,7 +26,7 @@ export type Customer = { id: string; name: string; phone: string; address: strin
 export type Purity = '24K' | '22K' | '18K' | 'Silver'
 export type Product = { id: string; name: string; purity: Purity; gross: number; net: number; cost: number; qty: number; photo?: string }
 export type Payment = { date: string; amount: number }
-export type Transaction = { id: string; kind: 'Sale' | 'Purchase' | 'Expense'; name: string; customer?: string; date: string; due: string; time: string; total: number; cost: number; payments: Payment[]; product?: Product; qty?: number; rate?: number; making?: number; tax?: number; discount?: number; other?: number; history?: string[] }
+export type Transaction = { id: string; kind: 'Sale' | 'Purchase' | 'Expense'; name: string; customer?: string; date: string; due: string; time: string; total: number; cost: number; payments: Payment[]; product?: Product; qty?: number; rate?: number; making?: number; wastage?: number; tax?: number; discount?: number; other?: number; history?: string[] }
 export type Rates = { date: string; time: string; values: Record<Purity, number> }
 export type State = { customers: Customer[]; products: Product[]; transactions: Transaction[]; rates: Rates[]; language: 'en' | 'hi'; reminders: boolean }
 export const balance = (t: Transaction) => Math.max(0, round(t.total - sum(t.payments, p => p.amount)))

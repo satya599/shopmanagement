@@ -1,1 +1,1 @@
-# shopmanagement
+# Jewellery Shopmanagement
